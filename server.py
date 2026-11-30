@@ -51,6 +51,27 @@ Endpoints:
                     have -> clean error JSON (502); the hub keeps the
                     /liked iframe instead of calling it. Per-tab 60s
                     cache, one retry on timeout/5xx, stale on error.
+  POST /api/chatq -> {"id", "status": "pending"}: enqueue a chat turn
+                    for the VM daemon. Body: {"id": str, "messages":
+                    [{"role": "user"|"assistant", "text": "..."}],
+                    "model": "default"|"openai"} (model optional,
+                    default "default"); body <= 64KB. Bad input -> 400,
+                    queue full -> 429. Duplicate id overwrites the entry.
+  GET /api/chatq?id=X -> {"id", "status": "pending"|"done"|"error",
+                    "answer"?, "model"?, "error"?}. Unknown or expired
+                    id -> 404. No token needed (the page polls its own id).
+  GET /api/chatq?pending=1 -> [{"id", "messages", "model"}] for pending
+                    items only; header X-Queue-Token must equal the
+                    CHATQ_TOKEN env var (missing/wrong -> 401). This is
+                    how the daemon discovers work.
+  POST /api/chatq/deliver -> {"id", "status": "done"|"error"}: the daemon
+                    delivers an answer ({"id", "answer", "model"}) or an
+                    error ({"id", "error"}); same X-Queue-Token auth.
+                    Unknown id -> 404, bad body -> 400.
+                    The server holds NO provider keys and makes NO model
+                    calls — it is a dumb queue. Entries expire after
+                    CHATQ_TTL seconds (default 300) and the queue caps at
+                    CHATQ_CAP entries (default 100).
   GET /media?url=<urlencoded Inven CDN URL> -> the media bytes, streamed.
                     Only https://upload*.inven.co.kr URLs are allowed (anything
                     else -> 400), so this cannot be abused as an open proxy.
@@ -778,6 +799,61 @@ def get_nimi_payload(tab):
                 "total": 0, "matched": [], "stale": False, "error": str(e)}, True
 
 
+# --- chat queue (dumb queue; the VM daemon does the model calls) --------
+# The server holds NO provider keys. The hub page enqueues a chat turn,
+# polls its own id for the answer, and a VM daemon (chatq_daemon.py)
+# polls ?pending=1 with the shared CHATQ_TOKEN, calls the free-model
+# helpers with its own vault credentials, and delivers the answer back.
+# Entries expire after CHATQ_TTL seconds (default 300) and the queue
+# caps at CHATQ_CAP unexpired entries (default 100); both overridable
+# by env for testing. Only counts are ever logged — never message
+# contents, answers, or the token.
+CHATQ_MAX_BODY = 65536  # 64KB request-body cap (enqueue + deliver)
+CHATQ_MODELS = ("default", "openai")
+
+_chatq = {}  # id -> {"id","messages","model","status","created","answer"|"error"}
+_chatq_lock = threading.Lock()
+_chatq_enqueued = 0
+_chatq_delivered = 0
+
+
+def _chatq_ttl():
+    try:
+        return max(1, int(os.environ.get("CHATQ_TTL", "300")))
+    except ValueError:
+        return 300
+
+
+def _chatq_cap():
+    try:
+        return max(1, int(os.environ.get("CHATQ_CAP", "100")))
+    except ValueError:
+        return 100
+
+
+def _chatq_purge_locked(now):
+    """Drop expired entries. Caller must hold _chatq_lock."""
+    ttl = _chatq_ttl()
+    for k in [k for k, v in _chatq.items() if now - v["created"] > ttl]:
+        del _chatq[k]
+
+
+def _chatq_token_ok(handler):
+    token = os.environ.get("CHATQ_TOKEN") or ""
+    return bool(token) and handler.headers.get("X-Queue-Token") == token
+
+
+def _validate_chatq_messages(messages):
+    if not isinstance(messages, list) or not messages:
+        return "messages must be a non-empty list"
+    for m in messages:
+        if (not isinstance(m, dict)
+                or m.get("role") not in ("user", "assistant")
+                or not isinstance(m.get("text"), str)):
+            return "each message needs role user|assistant and text string"
+    return None
+
+
 # --- media passthrough ----------------------------------------------------
 # Inven's CDN rejects embedded media requests whose Referer is a foreign
 # origin (HTTP 403), so the hub cannot load remote videos/photos directly
@@ -805,8 +881,8 @@ def _media_origin_headers(req_headers):
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Queue-Token")
 
     def _serve_media(self, head_only):
         """GET/HEAD /media?url=<urlencoded>. Streams the origin bytes."""
@@ -884,6 +960,117 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/api/chatq", "/api/chatq/",
+                               "/api/chatq/deliver", "/api/chatq/deliver/"):
+            self._send_json(404, {"error": "not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"error": "bad Content-Length"})
+            return
+        if length <= 0 or length > CHATQ_MAX_BODY:
+            self._send_json(400, {"error": "request body must be 1..65536 bytes"})
+            return
+        try:
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": "invalid JSON body"})
+            return
+        if not isinstance(data, dict):
+            self._send_json(400, {"error": "body must be a JSON object"})
+            return
+        if parsed.path.startswith("/api/chatq/deliver"):
+            self._chatq_deliver(data)
+        else:
+            self._chatq_enqueue(data)
+
+    def _chatq_enqueue(self, data):
+        """POST /api/chatq: validate and store (or overwrite) one entry."""
+        global _chatq_enqueued
+        qid = data.get("id")
+        messages = data.get("messages")
+        model = data.get("model", "default")
+        if not isinstance(qid, str) or not qid:
+            self._send_json(400, {"error": "id must be a non-empty string"})
+            return
+        err = _validate_chatq_messages(messages)
+        if err:
+            self._send_json(400, {"error": err})
+            return
+        if model not in CHATQ_MODELS:
+            self._send_json(400, {"error": 'model must be "default" or "openai"'})
+            return
+        now = time.time()
+        with _chatq_lock:
+            _chatq_purge_locked(now)
+            if qid not in _chatq and len(_chatq) >= _chatq_cap():
+                self._send_json(429, {"error": "queue full"})
+                return
+            _chatq[qid] = {
+                "id": qid,
+                "messages": [{"role": m["role"], "text": m["text"]}
+                             for m in messages],
+                "model": model,
+                "status": "pending",
+                "created": now,
+            }
+            _chatq_enqueued += 1
+            count = _chatq_enqueued
+        print(f"chatq enqueued count={count}", file=sys.stderr, flush=True)
+        self._send_json(200, {"id": qid, "status": "pending"})
+
+    def _chatq_deliver(self, data):
+        """POST /api/chatq/deliver: daemon stores an answer or an error."""
+        global _chatq_delivered
+        if not _chatq_token_ok(self):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        qid = data.get("id")
+        if not isinstance(qid, str) or not qid:
+            self._send_json(400, {"error": "id must be a non-empty string"})
+            return
+        has_answer = "answer" in data
+        has_error = "error" in data
+        if has_answer == has_error:
+            self._send_json(
+                400, {"error": 'body must carry exactly one of "answer" or "error"'})
+            return
+        if has_answer:
+            if not isinstance(data["answer"], str) or not data["answer"]:
+                self._send_json(400, {"error": "answer must be a non-empty string"})
+                return
+            if "model" in data and not isinstance(data["model"], str):
+                self._send_json(400, {"error": "model must be a string"})
+                return
+        else:
+            if not isinstance(data["error"], str) or not data["error"]:
+                self._send_json(400, {"error": "error must be a non-empty string"})
+                return
+        now = time.time()
+        with _chatq_lock:
+            _chatq_purge_locked(now)
+            entry = _chatq.get(qid)
+            if entry is None:
+                self._send_json(404, {"error": "unknown id"})
+                return
+            if has_answer:
+                entry["status"] = "done"
+                entry["answer"] = data["answer"]
+                if isinstance(data.get("model"), str) and data["model"]:
+                    entry["model"] = data["model"]
+            else:
+                entry["status"] = "error"
+                entry["error"] = data["error"]
+            _chatq_delivered += 1
+            count = _chatq_delivered
+            status = entry["status"]
+        print(f"chatq delivered count={count}", file=sys.stderr, flush=True)
+        self._send_json(200, {"id": qid, "status": status})
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/media":
@@ -907,6 +1094,41 @@ class Handler(BaseHTTPRequestHandler):
             tab = (qs.get("tab") or [""])[0]
             payload, failed = get_nimi_payload(tab)
             self._send_json(502 if failed else 200, payload)
+        elif parsed.path in ("/api/chatq", "/api/chatq/"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "1" in qs.get("pending", []):
+                if not _chatq_token_ok(self):
+                    self._send_json(401, {"error": "unauthorized"})
+                else:
+                    now = time.time()
+                    with _chatq_lock:
+                        _chatq_purge_locked(now)
+                        items = [{"id": e["id"], "messages": e["messages"],
+                                  "model": e["model"]}
+                                 for e in _chatq.values()
+                                 if e["status"] == "pending"]
+                    self._send_json(200, items)
+            else:
+                qid = (qs.get("id") or [""])[0]
+                if not qid:
+                    self._send_json(400, {"error": "id query parameter required"})
+                else:
+                    now = time.time()
+                    with _chatq_lock:
+                        _chatq_purge_locked(now)
+                        entry = _chatq.get(qid)
+                        out = None
+                        if entry is not None:
+                            out = {"id": entry["id"], "status": entry["status"],
+                                   "model": entry["model"]}
+                            if entry["status"] == "done":
+                                out["answer"] = entry["answer"]
+                            elif entry["status"] == "error":
+                                out["error"] = entry["error"]
+                    if out is None:
+                        self._send_json(404, {"error": "unknown id"})
+                    else:
+                        self._send_json(200, out)
         elif parsed.path in ("/health", "/health/"):
             body = b"ok"
             self.send_response(200)
@@ -922,6 +1144,10 @@ class Handler(BaseHTTPRequestHandler):
                     "GET /api/inven?all=1 -> all page-1 posts with media (newest 40).\n"
                     "GET /api/x?q=<keyword>&limit=10 -> X keyword search via Weir (newest 10).\n"
                     "GET /api/nimi?tab=popular|live|liked -> Nimi Wiki lists via api.nimi.wiki (popular = Bluesky ranking, live = Twitter realtime; liked needs a Nimi login).\n"
+                    "POST /api/chatq -> enqueue a chat turn for the VM daemon (JSON {id, messages, model}).\n"
+                    "GET /api/chatq?id=X -> poll the answer for your id (pending|done|error).\n"
+                    "GET /api/chatq?pending=1 -> daemon work list (X-Queue-Token required).\n"
+                    "POST /api/chatq/deliver -> daemon delivers an answer or error (X-Queue-Token required).\n"
                     "GET /media?url=<Inven CDN URL> -> streamed media bytes.\n").encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
