@@ -817,6 +817,21 @@ _chatq_enqueued = 0
 _chatq_delivered = 0
 
 
+# --- earnings state (hub "수익 관리" dashboard) ---------------------------
+# A single JSON blob holding the latest earnings snapshot (Phemex balance
+# + positions, bot status, Hypercall, 1xBet, make.fun). The VM updater
+# (earn_updater.py) POSTs a fresh snapshot with the shared CHATQ_TOKEN;
+# the hub page GETs it (public read, CORS open) and falls back to its
+# baked-in seed when nothing is stored yet. In-memory only, like the
+# chat queue — a server restart clears it until the next updater run.
+# Only counts/timestamps are ever logged — never balances, positions,
+# or the token.
+EARN_MAX_BODY = 65536  # 64KB request-body cap (same as the chat queue)
+_earn_state = {}  # the last accepted snapshot dict (empty = none yet)
+_earn_updated = 0.0  # epoch seconds of the last accepted snapshot
+_earn_lock = threading.Lock()
+
+
 def _chatq_ttl():
     try:
         return max(1, int(os.environ.get("CHATQ_TTL", "300")))
@@ -963,7 +978,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path not in ("/api/chatq", "/api/chatq/",
-                               "/api/chatq/deliver", "/api/chatq/deliver/"):
+                               "/api/chatq/deliver", "/api/chatq/deliver/",
+                               "/api/earn", "/api/earn/"):
             self._send_json(404, {"error": "not found"})
             return
         try:
@@ -983,10 +999,29 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             self._send_json(400, {"error": "body must be a JSON object"})
             return
-        if parsed.path.startswith("/api/chatq/deliver"):
+        if parsed.path.startswith("/api/earn"):
+            self._earn_update(data)
+        elif parsed.path.startswith("/api/chatq/deliver"):
             self._chatq_deliver(data)
         else:
             self._chatq_enqueue(data)
+
+    def _earn_update(self, data):
+        """POST /api/earn: store a fresh earnings snapshot (X-Queue-Token
+        required, same shared token as the chat queue). The body must be
+        a JSON object; it is stored verbatim and served back by GET."""
+        if not _chatq_token_ok(self):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        if not isinstance(data, dict) or not data:
+            self._send_json(400, {"error": "body must be a non-empty JSON object"})
+            return
+        global _earn_state, _earn_updated
+        now = time.time()
+        with _earn_lock:
+            _earn_state = data
+            _earn_updated = now
+        self._send_json(200, {"ok": True, "updated_at": now})
 
     def _chatq_enqueue(self, data):
         """POST /api/chatq: validate and store (or overwrite) one entry."""
@@ -1094,6 +1129,16 @@ class Handler(BaseHTTPRequestHandler):
             tab = (qs.get("tab") or [""])[0]
             payload, failed = get_nimi_payload(tab)
             self._send_json(502 if failed else 200, payload)
+        elif parsed.path in ("/api/earn", "/api/earn/"):
+            with _earn_lock:
+                state = dict(_earn_state)
+                updated = _earn_updated
+            if not state:
+                self._send_json(404, {"error": "no earn state yet"})
+            else:
+                out = dict(state)
+                out["server_updated_at"] = updated
+                self._send_json(200, out)
         elif parsed.path in ("/api/chatq", "/api/chatq/"):
             qs = urllib.parse.parse_qs(parsed.query)
             if "1" in qs.get("pending", []):
@@ -1148,6 +1193,8 @@ class Handler(BaseHTTPRequestHandler):
                     "GET /api/chatq?id=X -> poll the answer for your id (pending|done|error).\n"
                     "GET /api/chatq?pending=1 -> daemon work list (X-Queue-Token required).\n"
                     "POST /api/chatq/deliver -> daemon delivers an answer or error (X-Queue-Token required).\n"
+                    "POST /api/earn -> VM updater stores a fresh earnings snapshot (X-Queue-Token required).\n"
+                    "GET /api/earn -> latest earnings snapshot for the hub dashboard (public read).\n"
                     "GET /media?url=<Inven CDN URL> -> streamed media bytes.\n").encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
