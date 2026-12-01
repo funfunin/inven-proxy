@@ -54,9 +54,13 @@ Endpoints:
   POST /api/chatq -> {"id", "status": "pending"}: enqueue a chat turn
                     for the VM daemon. Body: {"id": str, "messages":
                     [{"role": "user"|"assistant", "text": "..."}],
-                    "model": "default"|"openai"} (model optional,
-                    default "default"); body <= 64KB. Bad input -> 400,
-                    queue full -> 429. Duplicate id overwrites the entry.
+                    "model": "default"|"openai"|"agnes"|"tokenharbor"|
+                    "cohere"|"commandcode"|"gemini"|"llm7"|"kenari"}
+                    (model optional, default "default"); body <= 64KB.
+                    Bad input -> 400, queue full -> 429. Duplicate id
+                    overwrites the entry. The single-model pickers call
+                    exactly one free model (no fallback); the VM daemon
+                    (chatq_daemon.py) holds the matching CHAINS.
   GET /api/chatq?id=X -> {"id", "status": "pending"|"done"|"error",
                     "answer"?, "model"?, "error"?}. Unknown or expired
                     id -> 404. No token needed (the page polls its own id).
@@ -809,7 +813,8 @@ def get_nimi_payload(tab):
 # by env for testing. Only counts are ever logged — never message
 # contents, answers, or the token.
 CHATQ_MAX_BODY = 65536  # 64KB request-body cap (enqueue + deliver)
-CHATQ_MODELS = ("default", "openai")
+CHATQ_MODELS = ("default", "openai", "agnes", "tokenharbor", "cohere",
+                "commandcode", "gemini", "llm7", "kenari")
 
 _chatq = {}  # id -> {"id","messages","model","status","created","answer"|"error"}
 _chatq_lock = threading.Lock()
@@ -1037,7 +1042,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": err})
             return
         if model not in CHATQ_MODELS:
-            self._send_json(400, {"error": 'model must be "default" or "openai"'})
+            self._send_json(400, {"error": "model must be one of: " +
+                                  ", ".join('"%s"' % m for m in CHATQ_MODELS)})
             return
         now = time.time()
         with _chatq_lock:
