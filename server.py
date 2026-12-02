@@ -814,7 +814,7 @@ def get_nimi_payload(tab):
 # contents, answers, or the token.
 CHATQ_MAX_BODY = 65536  # 64KB request-body cap (enqueue + deliver)
 CHATQ_MODELS = ("default", "openai", "agnes", "tokenharbor", "cohere",
-                "commandcode", "gemini", "llm7", "kenari")
+                "commandcode", "gemini", "llm7", "kenari", "grok")
 
 _chatq = {}  # id -> {"id","messages","model","status","created","answer"|"error"}
 _chatq_lock = threading.Lock()
