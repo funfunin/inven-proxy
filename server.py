@@ -55,23 +55,30 @@ Endpoints:
                     for the VM daemon. Body: {"id": str, "messages":
                     [{"role": "user"|"assistant", "text": "..."}],
                     "model": "default"|"openai"|"agnes"|"tokenharbor"|
-                    "cohere"|"commandcode"|"gemini"|"llm7"|"kenari"}
-                    (model optional, default "default"); body <= 64KB.
+                    "cohere"|"commandcode"|"gemini"|"llm7"|"kenari",
+                    "mode": "chat"|"agent"} (model optional, default
+                    "default"; mode optional, default "chat", any other
+                    value -> 400); body <= 64KB.
                     Bad input -> 400, queue full -> 429. Duplicate id
                     overwrites the entry. The single-model pickers call
                     exactly one free model (no fallback); the VM daemon
                     (chatq_daemon.py) holds the matching CHAINS.
   GET /api/chatq?id=X -> {"id", "status": "pending"|"done"|"error",
-                    "answer"?, "model"?, "error"?}. Unknown or expired
+                    "answer"?, "model"?, "sources"?, "error"?} ("sources"
+                    only on done entries delivered with sources; the key
+                    is absent otherwise). Unknown or expired
                     id -> 404. No token needed (the page polls its own id).
-  GET /api/chatq?pending=1 -> [{"id", "messages", "model"}] for pending
-                    items only; header X-Queue-Token must equal the
-                    CHATQ_TOKEN env var (missing/wrong -> 401). This is
-                    how the daemon discovers work.
+  GET /api/chatq?pending=1 -> [{"id", "messages", "model", "mode"}] for
+                    pending items only; header X-Queue-Token must equal
+                    the CHATQ_TOKEN env var (missing/wrong -> 401). This
+                    is how the daemon discovers work.
   POST /api/chatq/deliver -> {"id", "status": "done"|"error"}: the daemon
-                    delivers an answer ({"id", "answer", "model"}) or an
+                    delivers an answer ({"id", "answer", "model",
+                    "sources"?: [{"title", "url"}]}) or an
                     error ({"id", "error"}); same X-Queue-Token auth.
-                    Unknown id -> 404, bad body -> 400.
+                    Sources: max 8 kept, title cut to 200 chars, url cut
+                    to 500 chars; a malformed shape or a non-http/https
+                    url -> 400. Unknown id -> 404, bad body -> 400.
                     The server holds NO provider keys and makes NO model
                     calls — it is a dumb queue. Entries expire after
                     CHATQ_TTL seconds (default 300) and the queue caps at
@@ -815,8 +822,13 @@ def get_nimi_payload(tab):
 CHATQ_MAX_BODY = 65536  # 64KB request-body cap (enqueue + deliver)
 CHATQ_MODELS = ("default", "openai", "agnes", "tokenharbor", "cohere",
                 "commandcode", "gemini", "llm7", "kenari", "grok")
+CHATQ_MODES = ("chat", "agent")
+CHATQ_SOURCES_MAX = 8
+CHATQ_SOURCE_TITLE_MAX = 200
+CHATQ_SOURCE_URL_MAX = 500
 
-_chatq = {}  # id -> {"id","messages","model","status","created","answer"|"error"}
+_chatq = {}  # id -> {"id","messages","model","mode","status","created",
+             #       "answer" (+ optional "sources") | "error"}
 _chatq_lock = threading.Lock()
 _chatq_enqueued = 0
 _chatq_delivered = 0
@@ -872,6 +884,36 @@ def _validate_chatq_messages(messages):
                 or not isinstance(m.get("text"), str)):
             return "each message needs role user|assistant and text string"
     return None
+
+
+def _sanitize_chatq_sources(sources):
+    """Validate deliver "sources"; return (clean_list, error_or_None).
+
+    Malformed shapes are rejected (the caller answers 400): sources must
+    be a list of {"title": str, "url": str} objects and every url must
+    be an absolute http/https URL. Only the caps are sanitized by
+    truncation: at most CHATQ_SOURCES_MAX entries are kept, titles are
+    cut to CHATQ_SOURCE_TITLE_MAX chars and urls to
+    CHATQ_SOURCE_URL_MAX chars. Extra keys on an entry are dropped.
+    """
+    if not isinstance(sources, list):
+        return None, "sources must be a list"
+    clean = []
+    for s in sources[:CHATQ_SOURCES_MAX]:
+        if (not isinstance(s, dict)
+                or not isinstance(s.get("title"), str)
+                or not isinstance(s.get("url"), str)
+                or not s["url"]):
+            return None, 'each source needs "title" and "url" strings'
+        url = s["url"]
+        if any(c.isspace() or ord(c) < 32 for c in url):
+            return None, "source url must be an http/https URL"
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return None, "source url must be an http/https URL"
+        clean.append({"title": s["title"][:CHATQ_SOURCE_TITLE_MAX],
+                      "url": url[:CHATQ_SOURCE_URL_MAX]})
+    return clean, None
 
 
 # --- media passthrough ----------------------------------------------------
@@ -1034,6 +1076,7 @@ class Handler(BaseHTTPRequestHandler):
         qid = data.get("id")
         messages = data.get("messages")
         model = data.get("model", "default")
+        mode = data.get("mode", "chat")
         if not isinstance(qid, str) or not qid:
             self._send_json(400, {"error": "id must be a non-empty string"})
             return
@@ -1044,6 +1087,10 @@ class Handler(BaseHTTPRequestHandler):
         if model not in CHATQ_MODELS:
             self._send_json(400, {"error": "model must be one of: " +
                                   ", ".join('"%s"' % m for m in CHATQ_MODELS)})
+            return
+        if mode not in CHATQ_MODES:
+            self._send_json(400, {"error": "mode must be one of: " +
+                                  ", ".join('"%s"' % m for m in CHATQ_MODES)})
             return
         now = time.time()
         with _chatq_lock:
@@ -1056,6 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
                 "messages": [{"role": m["role"], "text": m["text"]}
                              for m in messages],
                 "model": model,
+                "mode": mode,
                 "status": "pending",
                 "created": now,
             }
@@ -1080,6 +1128,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(
                 400, {"error": 'body must carry exactly one of "answer" or "error"'})
             return
+        sources = None
         if has_answer:
             if not isinstance(data["answer"], str) or not data["answer"]:
                 self._send_json(400, {"error": "answer must be a non-empty string"})
@@ -1087,6 +1136,11 @@ class Handler(BaseHTTPRequestHandler):
             if "model" in data and not isinstance(data["model"], str):
                 self._send_json(400, {"error": "model must be a string"})
                 return
+            if "sources" in data:
+                sources, err = _sanitize_chatq_sources(data["sources"])
+                if err:
+                    self._send_json(400, {"error": err})
+                    return
         else:
             if not isinstance(data["error"], str) or not data["error"]:
                 self._send_json(400, {"error": "error must be a non-empty string"})
@@ -1103,9 +1157,16 @@ class Handler(BaseHTTPRequestHandler):
                 entry["answer"] = data["answer"]
                 if isinstance(data.get("model"), str) and data["model"]:
                     entry["model"] = data["model"]
+                if sources:
+                    entry["sources"] = sources
+                else:
+                    # No sources (or an empty list): the key stays absent
+                    # from the poll response, also on a re-deliver.
+                    entry.pop("sources", None)
             else:
                 entry["status"] = "error"
                 entry["error"] = data["error"]
+                entry.pop("sources", None)
             _chatq_delivered += 1
             count = _chatq_delivered
             status = entry["status"]
@@ -1155,7 +1216,8 @@ class Handler(BaseHTTPRequestHandler):
                     with _chatq_lock:
                         _chatq_purge_locked(now)
                         items = [{"id": e["id"], "messages": e["messages"],
-                                  "model": e["model"]}
+                                  "model": e["model"],
+                                  "mode": e.get("mode", "chat")}
                                  for e in _chatq.values()
                                  if e["status"] == "pending"]
                     self._send_json(200, items)
@@ -1174,6 +1236,9 @@ class Handler(BaseHTTPRequestHandler):
                                    "model": entry["model"]}
                             if entry["status"] == "done":
                                 out["answer"] = entry["answer"]
+                                if entry.get("sources"):
+                                    out["sources"] = [
+                                        dict(s) for s in entry["sources"]]
                             elif entry["status"] == "error":
                                 out["error"] = entry["error"]
                     if out is None:
