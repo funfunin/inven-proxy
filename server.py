@@ -98,6 +98,7 @@ Endpoints:
   GET /           -> tiny status page
 Deploy: Render (free tier) — see render.yaml / README.md.
 """
+import base64
 import concurrent.futures
 import html
 import http.client
@@ -940,6 +941,98 @@ def _media_origin_headers(req_headers):
     return headers
 
 
+# --- /api/search: token-gated web search for the chatq daemon's agent
+# mode. The daemon process cannot reach Bing/Naver directly (egress
+# timeouts measured 2026-12-13) but reaches this server fine, so the
+# fetch happens here. Same X-Queue-Token auth as the queue; the query
+# is never logged, only the result count.
+
+_SEARCH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+
+
+def _search_fetch(url, timeout):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": _SEARCH_UA,
+        "Accept-Language": "ko-KR,ko;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _strip_html(fragment):
+    text = re.sub(r"<[^>]+>", " ", fragment or "")
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _decode_bing_href(href):
+    """Bing result href -> real URL, or None. Redirect links carry the
+    target in the u= parameter as "a1" + base64; without u= the href
+    itself is used. Only http/https URLs are accepted."""
+    href = html.unescape(href or "").strip()
+    if not href:
+        return None
+    try:
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+    except ValueError:
+        return None
+    values = params.get("u")
+    if values:
+        encoded = values[0]
+        if encoded.startswith("a1"):
+            encoded = encoded[2:]
+        encoded += "=" * (-len(encoded) % 4)
+        try:
+            url = base64.urlsafe_b64decode(encoded).decode("utf-8", "replace")
+        except (ValueError, TypeError):
+            return None
+    else:
+        url = href
+    if url.startswith("http://") or url.startswith("https://"):
+        return url
+    return None
+
+
+def _parse_bing_html(page):
+    """Bing search page HTML -> up to 5 {title, url, snippet} results
+    from the b_algo blocks."""
+    results = []
+    blocks = re.split(r'<li[^>]*\bb_algo\b[^>]*>', page or "",
+                      flags=re.IGNORECASE)[1:]
+    for block in blocks:
+        if len(results) >= 5:
+            break
+        heading = re.search(
+            r'<h2[^>]*>\s*<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\')'
+            r'[^>]*>(.*?)</a>',
+            block, flags=re.IGNORECASE | re.DOTALL)
+        if not heading:
+            continue
+        url = _decode_bing_href(heading.group(1) or heading.group(2) or "")
+        title = _strip_html(heading.group(3))
+        if not url or not title:
+            continue
+        para = re.search(r"<p\b[^>]*>(.*?)</p>", block,
+                         flags=re.IGNORECASE | re.DOTALL)
+        snippet = _strip_html(para.group(1)) if para else ""
+        results.append({"title": title[:200], "url": url[:500],
+                        "snippet": snippet[:500]})
+    return results
+
+
+def _naver_search_text(page):
+    """Naver search page HTML -> visible text from the results marker,
+    capped. Empty string when the page carries no usable text."""
+    text = re.sub(r"<script.*?</script>", " ", page or "", flags=re.S)
+    text = re.sub(r"<style.*?</style>", " ", text, flags=re.S)
+    text = _strip_html(text)
+    marker = text.find("검색 결과")
+    if marker > 0:
+        text = text[marker:]
+    return text[:3500]
+
+
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -1026,7 +1119,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path not in ("/api/chatq", "/api/chatq/",
                                "/api/chatq/deliver", "/api/chatq/deliver/",
-                               "/api/earn", "/api/earn/"):
+                               "/api/earn", "/api/earn/",
+                               "/api/search", "/api/search/"):
             self._send_json(404, {"error": "not found"})
             return
         try:
@@ -1048,10 +1142,52 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path.startswith("/api/earn"):
             self._earn_update(data)
+        elif parsed.path.startswith("/api/search"):
+            self._search(data)
         elif parsed.path.startswith("/api/chatq/deliver"):
             self._chatq_deliver(data)
         else:
             self._chatq_enqueue(data)
+
+    def _search(self, data):
+        """POST /api/search: token-gated web search for the chatq
+        daemon's agent mode. Body {query, engine: "bing"|"naver"}.
+        Bing -> {results: [{title, url, snippet}]} (may be empty when
+        Bing serves its result-less shell page); Naver -> {text, url}.
+        Fetch failure -> 502. The query is never logged."""
+        if not _chatq_token_ok(self):
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        query = data.get("query")
+        engine = data.get("engine", "bing")
+        if not isinstance(query, str) or not query.strip() \
+                or len(query) > 200:
+            self._send_json(400, {"error": "query must be 1..200 chars"})
+            return
+        if engine not in ("bing", "naver"):
+            self._send_json(400, {"error": 'engine must be "bing" or "naver"'})
+            return
+        try:
+            if engine == "bing":
+                # mkt/cc params: &setlang=ko intermittently returns a
+                # result-less shell page (measured 2026-12-13).
+                url = ("https://www.bing.com/search?q="
+                       + urllib.parse.quote(query) + "&mkt=ko-KR&cc=KR")
+                results = _parse_bing_html(_search_fetch(url, 10))
+                print(f"search bing results={len(results)}",
+                      file=sys.stderr, flush=True)
+                self._send_json(200, {"results": results})
+            else:
+                url = ("https://search.naver.com/search.naver?query="
+                       + urllib.parse.quote(query))
+                text = _naver_search_text(_search_fetch(url, 15))
+                print(f"search naver text={len(text)}",
+                      file=sys.stderr, flush=True)
+                self._send_json(200, {"text": text, "url": url})
+        except Exception:
+            print(f"search {engine} fetch failed",
+                  file=sys.stderr, flush=True)
+            self._send_json(502, {"error": "search fetch failed"})
 
     def _earn_update(self, data):
         """POST /api/earn: store a fresh earnings snapshot (X-Queue-Token
